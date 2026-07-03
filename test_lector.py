@@ -76,6 +76,23 @@ def test_imagen_sin_esquinas_da_error_claro():
     assert "esquinas" in r.json()["detail"].lower()
 
 
+def test_foto_comprimida_por_telegram_600px():
+    """Telegram comprime a ~600px; debe seguir contando bien tras normalizar."""
+    import cv2
+    img = cv2.imread(FOTO)
+    chica = cv2.resize(img, (600, 800), interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(".jpg", chica, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    r = client.post(
+        "/leer",
+        content=buf.tobytes(),
+        headers={"Content-Type": "image/jpeg"},
+    )
+    assert r.status_code == 200, r.text
+    c = r.json()["conteos"]
+    assert c["izq"]["pases_completos"] == 6
+    assert c["der"]["pases_completos"] == 3
+
+
 def test_cuerpo_crudo_tambien_funciona():
     """n8n puede mandar el binario directo (sin multipart)."""
     with open(FOTO, "rb") as f:

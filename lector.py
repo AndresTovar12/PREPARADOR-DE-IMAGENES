@@ -52,6 +52,17 @@ SECCIONES = {
 
 ESCALA_PEDACITO = 3  # agrandar recortes: el OCR acierta mucho más en grande
 UMBRAL_TINTA = 0.06  # fracción de tinta interior para dar una casilla por marcada
+ANCHO_TRABAJO = 960  # normaliza cualquier foto a este ancho antes de detectar esquinas
+                     # (Telegram comprime a ~600px; los parámetros se afinaron a 960px)
+
+
+def _normalizar(img):
+    h, w = img.shape[:2]
+    if abs(w - ANCHO_TRABAJO) <= 8:
+        return img
+    escala = ANCHO_TRABAJO / w
+    interp = cv2.INTER_AREA if escala < 1 else cv2.INTER_CUBIC
+    return cv2.resize(img, (ANCHO_TRABAJO, int(h * escala)), interpolation=interp)
 
 
 def _esquinas(img):
@@ -63,7 +74,7 @@ def _esquinas(img):
     puntos = []
     for c in contornos:
         a = cv2.contourArea(c)
-        if a < 60 or a > 2000:
+        if a < 40 or a > 2600:
             continue
         x, y, bw, bh = cv2.boundingRect(c)
         if not (0.55 < bw / max(1, bh) < 1.8 and a / (bw * bh) > 0.6):
@@ -72,7 +83,7 @@ def _esquinas(img):
         pad = max(bw, bh)
         anillo = g[max(0, cy - 2 * pad):min(h, cy + 2 * pad),
                    max(0, cx - 2 * pad):min(w, cx + 2 * pad)]
-        if anillo.mean() < 120:  # debe estar rodeado de papel claro, no de fondo
+        if anillo.mean() < 110:  # debe estar rodeado de papel claro, no de fondo
             continue
         puntos.append((cx, cy))
     if len(puntos) < 4:
@@ -175,6 +186,7 @@ async def leer(request: Request, foto: UploadFile | None = None):
     if img is None:
         raise HTTPException(status_code=400, detail="El archivo no es una imagen legible.")
 
+    img = _normalizar(img)
     warp = _enderezar(img)
 
     conteos = {"izq": {}, "der": {}}
