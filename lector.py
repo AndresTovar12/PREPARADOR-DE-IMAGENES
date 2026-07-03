@@ -40,18 +40,20 @@ SECCIONES = {
     "qb_der": _m(760, 34, 898, 88),
     "segundo_qb_izq": _m(12, 388, 452, 568),
     "segundo_qb_der": _m(462, 376, 894, 560),
-    "td6_izq": _m(16, 628, 300, 660),
-    "pat1_izq": _m(16, 678, 300, 710),
-    "pat2_izq": _m(16, 726, 300, 758),
-    "td6_der": _m(470, 626, 760, 660),
-    "pat1_der": _m(470, 675, 760, 707),
-    "pat2_der": _m(470, 722, 760, 754),
     "tacleadas_izq": _m(12, 792, 448, 888),
     "tacleadas_der": _m(462, 790, 894, 886),
     "intercepciones_izq": _m(12, 888, 448, 968),
     "intercepciones_der": _m(462, 886, 894, 966),
     "resultado_izq": _m(12, 972, 448, 1078),
     "resultado_der": _m(462, 970, 894, 1076),
+}
+
+# Bloque ANOTÓ por equipo: dentro se DETECTAN los 3 renglones de casillas
+# (TD-6, 1pt, 2pt) por sus líneas — así no dependen de coordenadas fijas, que
+# se desalinean cuando Telegram comprime la foto.
+ANOTO_BLOQUE = {
+    "izq": _m(14, 618, 305, 768),
+    "der": _m(468, 614, 768, 762),
 }
 
 ESCALA_PEDACITO = 3  # agrandar recortes: el OCR acierta mucho más en grande
@@ -167,6 +169,27 @@ def _contar_rejilla(warp, x0, y0, x1, y1):
     return cuenta
 
 
+def _filas_anoto(warp, x0, y0, x1, y1, n=3):
+    """Detecta hasta n renglones de casillas dentro del bloque ANOTÓ.
+
+    Devuelve coordenadas absolutas (y_arriba, y_abajo) de cada renglón, hallando
+    las líneas horizontales impresas. Robusto a que la foto se desplace un poco.
+    """
+    g = cv2.cvtColor(warp[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
+    bw = cv2.adaptiveThreshold(g, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                               cv2.THRESH_BINARY_INV, 25, 10)
+    W = bw.shape[1]
+    hmask = cv2.morphologyEx(bw, cv2.MORPH_OPEN,
+                             cv2.getStructuringElement(cv2.MORPH_RECT, (max(20, int(W * 0.5)), 1)))
+    ys = _picos(hmask.sum(1).astype(float), frac=0.35)
+    filas = []
+    for i in range(len(ys) - 1):
+        alto = ys[i + 1] - ys[i]
+        if 24 <= alto <= 60:  # altura típica de un renglón de casillas
+            filas.append((y0 + ys[i], y0 + ys[i + 1]))
+    return filas[:n]
+
+
 def _pedacito_b64(warp, x0, y0, x1, y1):
     c = warp[y0:y1, x0:x1]
     H, W = c.shape[:2]
@@ -201,5 +224,16 @@ async def leer(request: Request, foto: UploadFile | None = None):
         {"seccion": nombre, "imagen_b64": _pedacito_b64(warp, *caja)}
         for nombre, caja in SECCIONES.items()
     ]
+
+    # ANOTÓ: detecta los 3 renglones (td6, 1pt, 2pt) por equipo y recorta cada uno
+    for lado, (bx0, by0, bx1, by1) in ANOTO_BLOQUE.items():
+        filas = _filas_anoto(warp, bx0, by0, bx1, by1, n=3)
+        for k, nombre in enumerate(("td6", "pat1", "pat2")):
+            if k < len(filas):
+                ra, rb = filas[k]
+                pedacitos.append({
+                    "seccion": f"{nombre}_{lado}",
+                    "imagen_b64": _pedacito_b64(warp, bx0, ra, bx1, rb),
+                })
 
     return {"ok": True, "conteos": conteos, "pedacitos": pedacitos}
