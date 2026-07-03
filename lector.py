@@ -1,0 +1,189 @@
+"""Preparador LEFAFCASE.
+
+Recibe la foto de una hoja de juego y devuelve:
+  - conteos: pases completos y pases de TD por equipo (medición de tinta, sin IA)
+  - pedacitos: recortes JPEG (base64) de cada sección manuscrita, listos para OCR
+
+La hoja impresa lleva 4 cuadros negros en las esquinas; con ellos se endereza
+la foto a un lienzo fijo de 900x1150, donde cada sección vive en coordenadas
+conocidas.
+"""
+import base64
+
+import cv2
+import numpy as np
+from fastapi import FastAPI, HTTPException, Request, UploadFile
+
+app = FastAPI(title="Preparador LEFAFCASE")
+
+ANCHO, ALTO = 900, 1150
+# La categoría/jornada se escriben ARRIBA de la línea de esquinas; el lienzo
+# incluye una franja extra para no decapitarlas.
+MARGEN_SUP = 40
+
+# Coordenadas (x0, y0, x1, y1) sobre el lienzo enderezado (ya con margen).
+def _m(x0, y0, x1, y1):
+    return (x0, y0 + MARGEN_SUP, x1, y1 + MARGEN_SUP)
+
+REJILLAS_PASES = {
+    ("izq", "pases_completos"): _m(12, 100, 436, 210),
+    ("izq", "pases_td"): _m(12, 262, 320, 356),
+    ("der", "pases_completos"): _m(470, 100, 894, 210),
+    ("der", "pases_td"): _m(470, 262, 762, 352),
+}
+
+SECCIONES = {
+    "encabezado": (0, 0, 900, 48 + MARGEN_SUP),
+    "equipo_izq": _m(20, 42, 300, 95),
+    "equipo_der": _m(462, 34, 740, 88),
+    "qb_izq": _m(300, 45, 440, 95),
+    "qb_der": _m(760, 34, 898, 88),
+    "segundo_qb_izq": _m(12, 388, 452, 568),
+    "segundo_qb_der": _m(462, 376, 894, 560),
+    "anoto_izq": _m(12, 596, 440, 758),
+    "anoto_der": _m(462, 584, 894, 748),
+    "tacleadas_izq": _m(12, 792, 448, 888),
+    "tacleadas_der": _m(462, 790, 894, 886),
+    "intercepciones_izq": _m(12, 888, 448, 968),
+    "intercepciones_der": _m(462, 886, 894, 966),
+    "resultado_izq": _m(12, 972, 448, 1078),
+    "resultado_der": _m(462, 970, 894, 1076),
+}
+
+ESCALA_PEDACITO = 3  # agrandar recortes: el OCR acierta mucho más en grande
+UMBRAL_TINTA = 0.06  # fracción de tinta interior para dar una casilla por marcada
+
+
+def _esquinas(img):
+    """Centros de los 4 cuadros negros de las esquinas de la hoja."""
+    g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    _, oscuro = cv2.threshold(g, 90, 255, cv2.THRESH_BINARY_INV)
+    contornos, _ = cv2.findContours(oscuro, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    h, w = g.shape
+    puntos = []
+    for c in contornos:
+        a = cv2.contourArea(c)
+        if a < 60 or a > 2000:
+            continue
+        x, y, bw, bh = cv2.boundingRect(c)
+        if not (0.55 < bw / max(1, bh) < 1.8 and a / (bw * bh) > 0.6):
+            continue
+        cx, cy = x + bw // 2, y + bh // 2
+        pad = max(bw, bh)
+        anillo = g[max(0, cy - 2 * pad):min(h, cy + 2 * pad),
+                   max(0, cx - 2 * pad):min(w, cx + 2 * pad)]
+        if anillo.mean() < 120:  # debe estar rodeado de papel claro, no de fondo
+            continue
+        puntos.append((cx, cy))
+    if len(puntos) < 4:
+        return None
+    P = np.array(puntos, float)
+    tl = P[np.argmin(P[:, 0] + P[:, 1])]
+    br = P[np.argmax(P[:, 0] + P[:, 1])]
+    tr = P[np.argmax(P[:, 0] - P[:, 1])]
+    bl = P[np.argmin(P[:, 0] - P[:, 1])]
+    esquinas = np.array([tl, tr, br, bl], np.float32)
+    if cv2.contourArea(esquinas.reshape(-1, 1, 2)) < 0.15 * w * h:
+        return None  # los 4 extremos no forman la hoja (falsos positivos)
+    return esquinas
+
+
+def _enderezar(img):
+    src = _esquinas(img)
+    if src is None:
+        raise HTTPException(
+            status_code=422,
+            detail="No encontré las 4 esquinas negras de la hoja. "
+                   "Toma la foto con la hoja completa y sin tapar las esquinas.",
+        )
+    dst = np.array([[0, MARGEN_SUP], [ANCHO, MARGEN_SUP],
+                    [ANCHO, ALTO + MARGEN_SUP], [0, ALTO + MARGEN_SUP]], np.float32)
+    M = cv2.getPerspectiveTransform(src, dst)
+    return cv2.warpPerspective(img, M, (ANCHO, ALTO + MARGEN_SUP))
+
+
+def _picos(senal, frac=0.4):
+    umbral = senal.max() * frac
+    activo = senal > umbral
+    centros, i, n = [], 0, len(activo)
+    while i < n:
+        if activo[i]:
+            j = i
+            while j < n and activo[j]:
+                j += 1
+            centros.append((i + j) // 2)
+            i = j
+        else:
+            i += 1
+    return centros
+
+
+def _contar_rejilla(warp, x0, y0, x1, y1):
+    """Cuenta casillas con tinta dentro de una rejilla impresa."""
+    g = cv2.cvtColor(warp[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
+    bw = cv2.adaptiveThreshold(g, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                               cv2.THRESH_BINARY_INV, 25, 10)
+    H, W = bw.shape
+    vmask = cv2.morphologyEx(bw, cv2.MORPH_OPEN,
+                             cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(10, int(H * 0.35)))))
+    hmask = cv2.morphologyEx(bw, cv2.MORPH_OPEN,
+                             cv2.getStructuringElement(cv2.MORPH_RECT, (max(12, int(W * 0.35)), 1)))
+    xs = _picos(vmask.sum(0).astype(float))
+    ys = _picos(hmask.sum(1).astype(float))
+    lineas = cv2.bitwise_or(cv2.dilate(vmask, np.ones((3, 3), np.uint8)),
+                            cv2.dilate(hmask, np.ones((3, 3), np.uint8)))
+    tinta = cv2.bitwise_and(bw, cv2.bitwise_not(lineas))
+
+    filas = [(ys[r], ys[r + 1]) for r in range(len(ys) - 1)]
+    alturas = [b - a for a, b in filas]
+    mediana = np.median(alturas) if alturas else 0
+    filas = [(a, b) for a, b in filas if (b - a) >= max(25, 0.5 * mediana)]
+
+    cuenta = 0
+    for cy0, cy1 in filas:
+        for c in range(len(xs) - 1):
+            cx0, cx1 = xs[c], xs[c + 1]
+            if cx1 - cx0 < 12:
+                continue
+            mx, my = int((cx1 - cx0) * 0.2), int((cy1 - cy0) * 0.2)
+            interior = tinta[cy0 + my:cy1 - my, cx0 + mx:cx1 - mx]
+            if interior.size and interior.mean() / 255.0 > UMBRAL_TINTA:
+                cuenta += 1
+    return cuenta
+
+
+def _pedacito_b64(warp, x0, y0, x1, y1):
+    c = warp[y0:y1, x0:x1]
+    H, W = c.shape[:2]
+    grande = cv2.resize(c, (W * ESCALA_PEDACITO, H * ESCALA_PEDACITO),
+                        interpolation=cv2.INTER_CUBIC)
+    ok, buf = cv2.imencode(".jpg", grande, [cv2.IMWRITE_JPEG_QUALITY, 92])
+    return base64.b64encode(buf).decode()
+
+
+@app.get("/salud")
+def salud():
+    return {"ok": True, "servicio": "preparador-lefafcase"}
+
+
+@app.post("/leer")
+async def leer(request: Request, foto: UploadFile | None = None):
+    datos = await foto.read() if foto is not None else await request.body()
+    if not datos:
+        raise HTTPException(status_code=400, detail="No llegó ninguna imagen.")
+    img = cv2.imdecode(np.frombuffer(datos, np.uint8), cv2.IMREAD_COLOR)
+    if img is None:
+        raise HTTPException(status_code=400, detail="El archivo no es una imagen legible.")
+
+    warp = _enderezar(img)
+
+    conteos = {"izq": {}, "der": {}}
+    for (lado, stat), caja in REJILLAS_PASES.items():
+        conteos[lado][stat] = _contar_rejilla(warp, *caja)
+
+    pedacitos = [
+        {"seccion": nombre, "imagen_b64": _pedacito_b64(warp, *caja)}
+        for nombre, caja in SECCIONES.items()
+    ]
+
+    return {"ok": True, "conteos": conteos, "pedacitos": pedacitos}
