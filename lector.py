@@ -169,25 +169,32 @@ def _contar_rejilla(warp, x0, y0, x1, y1):
     return cuenta
 
 
-def _filas_anoto(warp, x0, y0, x1, y1, n=3):
-    """Detecta hasta n renglones de casillas dentro del bloque ANOTÓ.
+def _filas_anoto(warp, x0, y0, x1, y1):
+    """Detecta las 3 filas de casillas (td6, 1pt, 2pt) del bloque ANOTÓ.
 
-    Devuelve coordenadas absolutas (y_arriba, y_abajo) de cada renglón, hallando
-    las líneas horizontales impresas. Robusto a que la foto se desplace un poco.
+    Devuelve hasta 3 cajas absolutas (x0, ya, x1, yb), de arriba a abajo. Una fila
+    de casillas se reconoce por tener REJILLA (≥8 líneas verticales); así se
+    distingue de las franjas de etiqueta (1pt/2pt), que casi no tienen líneas.
+    Busca la estructura, no un píxel fijo → robusto a que la foto se desplace.
     """
     g = cv2.cvtColor(warp[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
     bw = cv2.adaptiveThreshold(g, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
                                cv2.THRESH_BINARY_INV, 25, 10)
-    W = bw.shape[1]
+    H, W = bw.shape
+    vmask = cv2.morphologyEx(bw, cv2.MORPH_OPEN,
+                             cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(8, int(H * 0.05)))))
     hmask = cv2.morphologyEx(bw, cv2.MORPH_OPEN,
                              cv2.getStructuringElement(cv2.MORPH_RECT, (max(20, int(W * 0.5)), 1)))
-    ys = _picos(hmask.sum(1).astype(float), frac=0.35)
+    ys = _picos(hmask.sum(1).astype(float), frac=0.30)
     filas = []
     for i in range(len(ys) - 1):
-        alto = ys[i + 1] - ys[i]
-        if 24 <= alto <= 60:  # altura típica de un renglón de casillas
-            filas.append((y0 + ys[i], y0 + ys[i + 1]))
-    return filas[:n]
+        a, b = ys[i], ys[i + 1]
+        if b - a < 24:  # las franjas de etiqueta son más bajas
+            continue
+        xs = _picos(vmask[a:b, :].sum(0).astype(float), frac=0.4)
+        if len(xs) >= 8:  # rejilla de casillas (la etiqueta sólo tiene ~4 líneas)
+            filas.append((x0, y0 + a, x1, y0 + b))
+    return filas[:3]
 
 
 def _pedacito_b64(warp, x0, y0, x1, y1):
@@ -225,15 +232,16 @@ async def leer(request: Request, foto: UploadFile | None = None):
         for nombre, caja in SECCIONES.items()
     ]
 
-    # ANOTÓ: detecta los 3 renglones (td6, 1pt, 2pt) por equipo y recorta cada uno
+    # ANOTÓ: detecta las 3 filas (td6, 1pt, 2pt) por su rejilla y recorta cada
+    # fila completa. Un renglón con contenido lo lee limpio; las filas se
+    # identifican por estructura, así no se desalinean con la foto de Telegram.
     for lado, (bx0, by0, bx1, by1) in ANOTO_BLOQUE.items():
-        filas = _filas_anoto(warp, bx0, by0, bx1, by1, n=3)
-        for k, nombre in enumerate(("td6", "pat1", "pat2")):
+        filas = _filas_anoto(warp, bx0, by0, bx1, by1)
+        for k, stat in enumerate(("td6", "pat1", "pat2")):
             if k < len(filas):
-                ra, rb = filas[k]
                 pedacitos.append({
-                    "seccion": f"{nombre}_{lado}",
-                    "imagen_b64": _pedacito_b64(warp, bx0, ra, bx1, rb),
+                    "seccion": f"{stat}_{lado}",
+                    "imagen_b64": _pedacito_b64(warp, *filas[k]),
                 })
 
     return {"ok": True, "conteos": conteos, "pedacitos": pedacitos}
