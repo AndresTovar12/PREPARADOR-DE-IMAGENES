@@ -34,8 +34,8 @@ REJILLAS_PASES = {
 
 SECCIONES = {
     "encabezado": (0, 0, 900, 48 + MARGEN_SUP),
-    "equipo_izq": _m(20, 42, 300, 95),
-    "equipo_der": _m(462, 34, 740, 88),
+    "equipo_izq": _m(20, 32, 340, 125),
+    "equipo_der": _m(462, 24, 780, 118),
     "qb_izq": _m(300, 45, 440, 95),
     "qb_der": _m(760, 34, 898, 88),
     "segundo_qb_izq": _m(12, 388, 452, 568),
