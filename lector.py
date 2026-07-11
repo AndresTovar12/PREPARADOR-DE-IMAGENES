@@ -71,27 +71,60 @@ def _normalizar(img):
     return cv2.resize(img, (ANCHO_TRABAJO, int(h * escala)), interpolation=interp)
 
 
+def _mascara_hoja(img):
+    """Máscara rellena de la hoja (zona clara grande sobre el fondo).
+
+    Otsu separa papel/fondo sin umbral fijo, así aguanta cualquier luz. Devuelve
+    None si no hay una hoja que ocupe al menos el 15% del cuadro.
+    """
+    h, w = img.shape[:2]
+    g = cv2.GaussianBlur(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), (5, 5), 0)
+    _, claro = cv2.threshold(g, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    claro = cv2.morphologyEx(claro, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
+    contornos, _ = cv2.findContours(claro, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contornos:
+        return None
+    hoja = max(contornos, key=cv2.contourArea)
+    if cv2.contourArea(hoja) < 0.15 * w * h:
+        return None
+    mask = np.zeros((h, w), np.uint8)
+    cv2.drawContours(mask, [hoja], -1, 255, -1)
+    return mask
+
+
 def _esquinas(img):
-    """Centros de los 4 cuadros negros de las esquinas de la hoja."""
+    """Centros de los 4 cuadros negros de las esquinas de la hoja.
+
+    Robusto a foto de celular normal (inclinada, lejos, con sombra, fondo con
+    ruido): primero ubica la HOJA y luego busca los cuadros SOLO dentro de ella
+    (así el fondo no mete falsos positivos y no hace falta exigir papel blanco
+    alrededor, que fallaba con una esquina pegada a sombra). El blackhat resalta
+    manchas oscuras aunque estén en penumbra; los tamaños son relativos a la hoja
+    (invariante a la distancia).
+    """
+    h, w = img.shape[:2]
+    mask = _mascara_hoja(img)
+    if mask is None:
+        return None
+    area_hoja = cv2.countNonZero(mask)
+    interior = cv2.erode(mask, np.ones((9, 9), np.uint8))  # descarta el borde/sombra del papel
     g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    _, oscuro = cv2.threshold(g, 90, 255, cv2.THRESH_BINARY_INV)
+    lado = max(31, round(w * 0.06)) | 1  # kernel mayor que un cuadro fiducial
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (lado, lado))
+    bh = cv2.morphologyEx(g, cv2.MORPH_BLACKHAT, k)
+    _, oscuro = cv2.threshold(bh, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    oscuro = cv2.bitwise_and(oscuro, interior)
+    oscuro = cv2.morphologyEx(oscuro, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
     contornos, _ = cv2.findContours(oscuro, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    h, w = g.shape
     puntos = []
     for c in contornos:
         a = cv2.contourArea(c)
-        if a < 40 or a > 2600:
+        if a < 0.00006 * area_hoja or a > 0.006 * area_hoja:
             continue
-        x, y, bw, bh = cv2.boundingRect(c)
-        if not (0.55 < bw / max(1, bh) < 1.8 and a / (bw * bh) > 0.6):
+        x, y, bw, bh_ = cv2.boundingRect(c)
+        if not (0.45 < bw / max(1, bh_) < 2.2 and a / (bw * bh_) > 0.55):
             continue
-        cx, cy = x + bw // 2, y + bh // 2
-        pad = max(bw, bh)
-        anillo = g[max(0, cy - 2 * pad):min(h, cy + 2 * pad),
-                   max(0, cx - 2 * pad):min(w, cx + 2 * pad)]
-        if anillo.mean() < 110:  # debe estar rodeado de papel claro, no de fondo
-            continue
-        puntos.append((cx, cy))
+        puntos.append((x + bw / 2, y + bh_ / 2))
     if len(puntos) < 4:
         return None
     P = np.array(puntos, float)
@@ -100,6 +133,8 @@ def _esquinas(img):
     tr = P[np.argmax(P[:, 0] - P[:, 1])]
     bl = P[np.argmin(P[:, 0] - P[:, 1])]
     esquinas = np.array([tl, tr, br, bl], np.float32)
+    if len({(round(x), round(y)) for x, y in esquinas}) < 4:
+        return None  # una esquina no se detectó: dos extremos colapsaron
     if cv2.contourArea(esquinas.reshape(-1, 1, 2)) < 0.15 * w * h:
         return None  # los 4 extremos no forman la hoja (falsos positivos)
     return esquinas
